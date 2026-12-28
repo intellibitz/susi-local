@@ -36,7 +36,7 @@ server.
    ```sh
    susi-local init focus-recipe.json --id starter-daily-focus --title "Daily Focus Check"
    # or scaffold via Node in susi-marketplace:
-   # npx susi-recipe-kit init starter-daily-focus --title "Daily Focus Check"
+   # node bin/susi-recipe-kit.mjs init starter-daily-focus --title "Daily Focus Check"
    ```
 2. **Validate** against the shared schema, formula, rule, and safety constraints:
    ```sh
@@ -53,7 +53,7 @@ server.
    ```
 4. **Use in Susi Buddy:**
    - Open **Susi Buddy Free** (Web at [susi.thevar.cc/buddy](https://susi.thevar.cc/buddy) or Desktop/Mobile from [susi.thevar.cc/downloads](https://susi.thevar.cc/downloads)).
-   - Import your verified recipe JSON or `SKILL.md` under **Settings → Marketplace**, or open a PR to contribute free Apache-2.0 recipes to [`intellibitz/susi-marketplace`](https://github.com/intellibitz/susi-marketplace).
+   - Import your verified recipe JSON or `SKILL.md` under **Settings → Marketplace**, or submit a free Apache-2.0 recipe through the [Marketplace issue form](https://github.com/intellibitz/susi-marketplace/issues/new?template=submit_free_wall.yml) or the in-app submission flow.
 
 ## Safety Model
 
