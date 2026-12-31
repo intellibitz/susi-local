@@ -281,7 +281,44 @@ fn cmd_run(args: Vec<String>) -> Result<i32, String> {
         }
     }
     let path = file.ok_or_else(|| "run requires <recipe.json>".to_owned())?;
+    if overrides.len() > crate::recipe::MAX_INPUTS {
+        return Err(format!(
+            "supplied inputs exceed {} limit",
+            crate::recipe::MAX_INPUTS
+        ));
+    }
+    for (k, v) in &overrides {
+        if crate::expr::is_blocked_key(k) {
+            return Err(format!("input key `{k}` is forbidden"));
+        }
+        if !v.is_finite() {
+            return Err(format!("input `{k}` must be a finite number"));
+        }
+    }
     let recipe = load_recipe(&path)?;
+    let validation = validate_recipe(&recipe);
+    if !validation.valid {
+        return Err(format!(
+            "invalid recipe `{}`: {}",
+            recipe.id,
+            validation.errors.join("; ")
+        ));
+    }
+    let mut combined_keys: std::collections::BTreeSet<&str> =
+        recipe.sample_inputs.keys().map(String::as_str).collect();
+    combined_keys.extend(overrides.keys().map(String::as_str));
+    if combined_keys.len() > crate::recipe::MAX_INPUTS {
+        return Err(format!(
+            "combined recipe inputs exceed {} limit",
+            crate::recipe::MAX_INPUTS
+        ));
+    }
+    if recipe.requires_approval && !approved {
+        return Err(format!(
+            "recipe `{}` requires explicit approval; re-run with --approve",
+            recipe.id
+        ));
+    }
     let report = evaluate_recipe(&recipe, &overrides);
     if as_json {
         let out = json!({

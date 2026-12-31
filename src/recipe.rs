@@ -142,24 +142,43 @@ pub struct ScenarioOutcome {
     pub evaluation: EvaluationReport,
 }
 
+const MAX_RECIPE_JSON_DEPTH: usize = 64;
+
 fn check_no_code_exec_flag(val: &Value) -> Result<(), String> {
-    let candidates = [
-        val.get("allow_code_execution"),
-        val.get("manifest")
-            .and_then(|m| m.get("allow_code_execution")),
-        val.get("dsl").and_then(|d| d.get("allow_code_execution")),
-        val.get("brain_harness")
-            .and_then(|b| b.get("allow_code_execution")),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if candidate.as_bool() == Some(true) {
-            return Err(
-                "refused: allow_code_execution must be false for declarative recipes".to_owned(),
-            );
+    check_no_code_exec_flag_depth(val, 0)
+}
+
+fn check_no_code_exec_flag_depth(val: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_RECIPE_JSON_DEPTH {
+        return Err(format!(
+            "refused: recipe JSON nesting exceeds {MAX_RECIPE_JSON_DEPTH} levels"
+        ));
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("allow_code_execution") {
+                    if v.as_bool() == Some(true) {
+                        return Err(
+                            "refused: allow_code_execution must be false for declarative recipes"
+                                .to_owned(),
+                        );
+                    }
+                    if !v.is_boolean() {
+                        return Err(
+                            "refused: allow_code_execution must be a boolean (false)".to_owned()
+                        );
+                    }
+                }
+                check_no_code_exec_flag_depth(v, depth + 1)?;
+            }
         }
-        if !candidate.is_boolean() {
-            return Err("refused: allow_code_execution must be a boolean (false)".to_owned());
+        Value::Array(items) => {
+            for item in items {
+                check_no_code_exec_flag_depth(item, depth + 1)?;
+            }
         }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
     Ok(())
 }
@@ -478,8 +497,32 @@ pub fn simulate_scenarios(
 }
 
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFF {
+                    let _ = write!(out, "\\x{code:02X}");
+                } else if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{code:04X}");
+                } else {
+                    let _ = write!(out, "\\U{code:08X}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Exports a declarative recipe as an Agent Skill (`SKILL.md`).
