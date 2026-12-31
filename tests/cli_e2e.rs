@@ -84,7 +84,7 @@ fn init_validate_run_simulate_and_export_skill_end_to_end() {
     let run_fail: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(run_fail["passed"], false);
 
-    // Simulate multiple what-if scenarios.
+    // Unapproved simulate of a `requires_approval: true` recipe must fail closed (R70-094).
     std::fs::write(
         &scenarios,
         json!({
@@ -104,9 +104,30 @@ fn init_validate_run_simulate_and_export_skill_end_to_end() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--approve"));
+
+    // Simulate multiple what-if scenarios once approved (explicit dry_run: true).
+    let out = Command::new(bin())
+        .args([
+            "simulate",
+            recipe.to_str().unwrap(),
+            "--scenarios",
+            scenarios.to_str().unwrap(),
+            "--approve",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let sim: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sim.as_array().unwrap().len(), 2);
+    let arr = sim.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert!(arr.iter().all(|item| item["dry_run"] == true), "{sim}");
 
     // Export SKILL.md.
     let out = Command::new(bin())
@@ -604,4 +625,103 @@ fn r68_081_yaml_escape_nested_code_exec_and_mcp_approval_and_input_caps() {
         .as_str()
         .unwrap()
         .contains("exceed"));
+}
+
+#[test]
+fn r70_094_memory_secret_guard_concurrency_and_simulate_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = susi_local::memory::MemoryStore::new(dir.path());
+
+    // 1. Secret-leak guard blocks credentials in content and tags without echoing them.
+    let fake_aws = format!("AKIA{}", "7".repeat(16));
+    let fake_ghp = ["ghp_", "1234567890", "abcdefghij"].concat();
+    let fake_pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    for secret in [&fake_aws, &fake_ghp, &fake_pem] {
+        let err = store.remember(secret, vec![]).unwrap_err();
+        assert!(err.contains("secret-leak guard"), "{err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+    }
+    assert!(store
+        .remember("benign note", vec![fake_ghp.clone()])
+        .unwrap_err()
+        .contains("secret-leak guard"));
+
+    // 2. Concurrent remember() calls under exclusive kernel lock never lose entries.
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let st = store.clone();
+            thread::spawn(move || {
+                st.remember(&format!("parallel entry {i}"), vec!["sync".to_owned()])
+                    .unwrap();
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.entries, 8);
+
+    // 3. Unix: symlinked memory.jsonl is refused and real file is 0600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let mode = std::fs::metadata(store.file_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("other.txt");
+        std::fs::write(&target, "not memory\n").unwrap();
+        symlink(&target, sym_dir.path().join("memory.jsonl")).unwrap();
+        let sym_store = susi_local::memory::MemoryStore::new(sym_dir.path());
+        assert!(sym_store.list(10).is_err());
+        assert!(sym_store.remember("hello", vec![]).is_err());
+    }
+
+    // 4. `simulate` refuses blocked keys, invalid recipes, and > MAX_SCENARIOS.
+    let recipe_path = dir.path().join("focus.json");
+    Command::new(bin())
+        .args(["init", recipe_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let bad_scenarios = dir.path().join("bad_scenarios.json");
+    std::fs::write(
+        &bad_scenarios,
+        json!({ "poison": { "__proto__": 1.0 } }).to_string(),
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args([
+            "simulate",
+            recipe_path.to_str().unwrap(),
+            "--scenarios",
+            bad_scenarios.to_str().unwrap(),
+            "--approve",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("forbidden"));
+
+    let mut too_many = serde_json::Map::new();
+    for i in 0..=susi_local::recipe::MAX_SCENARIOS {
+        too_many.insert(format!("s{i}"), json!({ "completed_blocks": 3 }));
+    }
+    let many_path = dir.path().join("many.json");
+    std::fs::write(&many_path, Value::Object(too_many).to_string()).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "simulate",
+            recipe_path.to_str().unwrap(),
+            "--scenarios",
+            many_path.to_str().unwrap(),
+            "--approve",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exceeds"));
 }

@@ -135,9 +135,15 @@ pub struct EvaluationReport {
     pub rules: Vec<RuleOutcome>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioOutcome {
     pub name: String,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
     pub overrides: BTreeMap<String, f64>,
     pub evaluation: EvaluationReport,
 }
@@ -480,7 +486,72 @@ pub fn evaluate_recipe(recipe: &Recipe, overrides: &BTreeMap<String, f64>) -> Ev
     }
 }
 
-/// Evaluates up to `MAX_SCENARIOS` named what-if override maps against `recipe`.
+/// Validates `recipe`, supplied `overrides`, combined input count, and approval gate before
+/// evaluation or dry-run simulation (`R70-094`).
+pub fn validate_inputs_for_recipe(
+    recipe: &Recipe,
+    overrides: &BTreeMap<String, f64>,
+    approved: bool,
+) -> Result<(), String> {
+    if overrides.len() > MAX_INPUTS {
+        return Err(format!("supplied inputs exceed {MAX_INPUTS} limit"));
+    }
+    for (k, v) in overrides {
+        if is_blocked_key(k) {
+            return Err(format!("input key `{k}` is forbidden"));
+        }
+        if !v.is_finite() {
+            return Err(format!("input `{k}` must be a finite number"));
+        }
+    }
+    let validation = validate_recipe(recipe);
+    if !validation.valid {
+        return Err(format!(
+            "invalid recipe `{}`: {}",
+            recipe.id,
+            validation.errors.join("; ")
+        ));
+    }
+    let mut combined_keys: BTreeSet<&str> =
+        recipe.sample_inputs.keys().map(String::as_str).collect();
+    combined_keys.extend(overrides.keys().map(String::as_str));
+    if combined_keys.len() > MAX_INPUTS {
+        return Err(format!("combined recipe inputs exceed {MAX_INPUTS} limit"));
+    }
+    if recipe.requires_approval && !approved {
+        return Err(format!(
+            "recipe `{}` requires explicit approval; re-run with --approve",
+            recipe.id
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a scenario batch against `recipe` (recipe validity, `MAX_SCENARIOS`, per-scenario
+/// input caps and blocked keys, and `requires_approval`) prior to dry-run simulation (`R70-094`).
+pub fn validate_scenarios_for_recipe(
+    recipe: &Recipe,
+    scenarios: &[(String, BTreeMap<String, f64>)],
+    approved: bool,
+) -> Result<(), String> {
+    if scenarios.len() > MAX_SCENARIOS {
+        return Err(format!(
+            "scenario count {} exceeds {MAX_SCENARIOS} limit",
+            scenarios.len()
+        ));
+    }
+    validate_inputs_for_recipe(recipe, &BTreeMap::new(), approved)?;
+    for (name, overrides) in scenarios {
+        if name.trim().is_empty() {
+            return Err("scenario name cannot be empty".to_owned());
+        }
+        validate_inputs_for_recipe(recipe, overrides, approved)
+            .map_err(|why| format!("scenario `{name}`: {why}"))?;
+    }
+    Ok(())
+}
+
+/// Evaluates up to `MAX_SCENARIOS` named what-if override maps against `recipe` in dry-run mode.
 pub fn simulate_scenarios(
     recipe: &Recipe,
     scenarios: &[(String, BTreeMap<String, f64>)],
@@ -490,6 +561,7 @@ pub fn simulate_scenarios(
         .take(MAX_SCENARIOS)
         .map(|(name, overrides)| ScenarioOutcome {
             name: name.clone(),
+            dry_run: true,
             overrides: overrides.clone(),
             evaluation: evaluate_recipe(recipe, overrides),
         })

@@ -13,7 +13,7 @@ use crate::mcp::serve_stdio;
 use crate::memory::{MemoryEntry, MemoryStore};
 use crate::recipe::{
     evaluate_recipe, export_skill_md, parse_recipe_json, simulate_scenarios, starter_recipe,
-    validate_recipe, MAX_RECIPE_BYTES,
+    validate_inputs_for_recipe, validate_recipe, validate_scenarios_for_recipe, MAX_RECIPE_BYTES,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -27,7 +27,7 @@ Usage:
   susi-local init [path] [--id ID] [--title TITLE] [--force]
   susi-local validate <recipe.json> [--json]
   susi-local run <recipe.json> [--input key=val]... [--inputs file.json] [--approve] [--json]
-  susi-local simulate <recipe.json> --scenarios <file.json> [--json]
+  susi-local simulate <recipe.json> --scenarios <file.json> [--approve] [--json]
   susi-local export-skill <recipe.json> [--out path]
   susi-local memory remember <text> [--tag TAG]... [--state-dir DIR] [--json]
   susi-local memory recall <query> [--limit N] [--state-dir DIR] [--json]
@@ -61,11 +61,17 @@ fn default_state_dir() -> PathBuf {
 }
 
 fn read_text_bounded(path: &Path, limit: usize) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot stat `{}`: {e}", path.display()))?;
-    if meta.len() > limit as u64 {
+    use std::io::Read as _;
+    let file = crate::memory::open_regular_nofollow(path)
+        .map_err(|e| format!("cannot safely open `{}`: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    if raw.len() > limit {
         return Err(format!("`{}` exceeds {limit} byte limit", path.display()));
     }
-    fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))
+    String::from_utf8(raw).map_err(|e| format!("`{}` is not valid UTF-8: {e}", path.display()))
 }
 
 fn load_recipe(path: &str) -> Result<crate::recipe::Recipe, String> {
@@ -281,44 +287,8 @@ fn cmd_run(args: Vec<String>) -> Result<i32, String> {
         }
     }
     let path = file.ok_or_else(|| "run requires <recipe.json>".to_owned())?;
-    if overrides.len() > crate::recipe::MAX_INPUTS {
-        return Err(format!(
-            "supplied inputs exceed {} limit",
-            crate::recipe::MAX_INPUTS
-        ));
-    }
-    for (k, v) in &overrides {
-        if crate::expr::is_blocked_key(k) {
-            return Err(format!("input key `{k}` is forbidden"));
-        }
-        if !v.is_finite() {
-            return Err(format!("input `{k}` must be a finite number"));
-        }
-    }
     let recipe = load_recipe(&path)?;
-    let validation = validate_recipe(&recipe);
-    if !validation.valid {
-        return Err(format!(
-            "invalid recipe `{}`: {}",
-            recipe.id,
-            validation.errors.join("; ")
-        ));
-    }
-    let mut combined_keys: std::collections::BTreeSet<&str> =
-        recipe.sample_inputs.keys().map(String::as_str).collect();
-    combined_keys.extend(overrides.keys().map(String::as_str));
-    if combined_keys.len() > crate::recipe::MAX_INPUTS {
-        return Err(format!(
-            "combined recipe inputs exceed {} limit",
-            crate::recipe::MAX_INPUTS
-        ));
-    }
-    if recipe.requires_approval && !approved {
-        return Err(format!(
-            "recipe `{}` requires explicit approval; re-run with --approve",
-            recipe.id
-        ));
-    }
+    validate_inputs_for_recipe(&recipe, &overrides, approved)?;
     let report = evaluate_recipe(&recipe, &overrides);
     if as_json {
         let out = json!({
@@ -380,11 +350,13 @@ fn cmd_run(args: Vec<String>) -> Result<i32, String> {
 fn cmd_simulate(args: Vec<String>) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut scenarios_path: Option<String> = None;
+    let mut approved = false;
     let mut as_json = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--scenarios" => scenarios_path = Some(need_value(&mut iter, "--scenarios")?),
+            "--approve" => approved = true,
             "--json" => as_json = true,
             other if other.starts_with('-') => return Err(format!("unknown flag `{other}`")),
             other => file = Some(other.to_owned()),
@@ -395,6 +367,7 @@ fn cmd_simulate(args: Vec<String>) -> Result<i32, String> {
         scenarios_path.ok_or_else(|| "simulate requires --scenarios <file>".to_owned())?;
     let recipe = load_recipe(&path)?;
     let scenarios = load_scenarios(&sc_path)?;
+    validate_scenarios_for_recipe(&recipe, &scenarios, approved)?;
     let outcomes = simulate_scenarios(&recipe, &scenarios);
     if as_json {
         println!(
@@ -405,7 +378,7 @@ fn cmd_simulate(args: Vec<String>) -> Result<i32, String> {
     } else {
         for s in &outcomes {
             println!(
-                "{} {}: {}/{} rules passed",
+                "[dry-run] {} {}: {}/{} rules passed",
                 if s.evaluation.passed { "PASS" } else { "FAIL" },
                 s.name,
                 s.evaluation.passed_count,
@@ -580,7 +553,18 @@ fn cmd_chat(args: Vec<String>) -> Result<i32, String> {
     }
     let prompt = prompt_parts.join(" ");
     let recipe = match recipe_path {
-        Some(path) => Some(load_recipe(&path)?),
+        Some(path) => {
+            let loaded = load_recipe(&path)?;
+            let validation = validate_recipe(&loaded);
+            if !validation.valid {
+                return Err(format!(
+                    "invalid recipe `{}`: {}",
+                    loaded.id,
+                    validation.errors.join("; ")
+                ));
+            }
+            Some(loaded)
+        }
         None => None,
     };
     let memories = if use_memory {
